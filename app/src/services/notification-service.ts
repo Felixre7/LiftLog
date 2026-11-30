@@ -4,6 +4,7 @@ import { Dispatch } from '@reduxjs/toolkit';
 import {
   AndroidImportance,
   AndroidNotificationVisibility,
+  deleteNotificationChannelAsync,
   setNotificationChannelAsync,
   setNotificationHandler,
 } from 'expo-notifications';
@@ -28,15 +29,19 @@ if (Platform.OS === 'android') {
     lockscreenVisibility: AndroidNotificationVisibility.PUBLIC,
     bypassDnd: false,
   });
-  void setNotificationChannelAsync('rest_channel', {
+  // Rest alert sound is played by the workout worker on the media stream; keep this channel silent
+  // so it vibrates without playing a duplicate notification sound, and delete the old channel.
+  void setNotificationChannelAsync('rest_channel_silent', {
     name: 'Rest Notifications',
     description: 'A notification alerting you that your rest is over',
     importance: AndroidImportance.DEFAULT,
+    sound: null,
     enableVibrate: true,
     showBadge: true,
     lockscreenVisibility: AndroidNotificationVisibility.PUBLIC,
     bypassDnd: false,
   });
+  void deleteNotificationChannelAsync('rest_channel');
 }
 /**
  * Notification service is used for displaying dumb notifications through expo notifications

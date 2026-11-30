@@ -44,6 +44,9 @@ class WorkoutUpdatedHandler(
     ) {
         try {
             val workoutUpdatedEvent = event.payload as WorkoutUpdatedEvent
+            if (workoutUpdatedEvent.restTimerInfo == null && workoutUpdatedEvent.cardioTimerInfo == null) {
+                notificationManager.cancelRestTone()
+            }
 
             when {
                 workoutUpdatedEvent.restTimerInfo != null -> showRestTimerNotification(event.translations, workoutUpdatedEvent)
@@ -344,5 +347,6 @@ class WorkoutUpdatedHandler(
 
     override fun onDestroy() {
         timer.destroy()
+        notificationManager.cancelRestTone()
     }
 }
