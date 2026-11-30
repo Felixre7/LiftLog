@@ -4,9 +4,13 @@
   "properties": {
     "notificationsEnabled": {
       "type": "boolean"
+    },
+    "restCountdownTonesEnabled": {
+      "type": "boolean"
     }
   },
   "required": [
-    "notificationsEnabled"
+    "notificationsEnabled",
+    "restCountdownTonesEnabled"
   ]
 }

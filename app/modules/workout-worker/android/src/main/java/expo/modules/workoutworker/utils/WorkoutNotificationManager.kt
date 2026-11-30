@@ -3,6 +3,16 @@ package expo.modules.workoutworker.utils
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import androidx.annotation.DrawableRes
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE
@@ -35,6 +45,16 @@ enum class RestWindow(@DrawableRes val icon: Int) {
 
 class WorkoutNotificationManager(private val context: Context) {
 
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val restToneHandler = Handler(Looper.getMainLooper())
+    private val restCountdownPlaybacks = mutableMapOf<Long, AudioTrack>()
+    private var restToneAudioFocusRequest: AudioFocusRequest? = null
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            cancelRestCountdownTones()
+        }
+    }
+
     companion object {
         const val PERSISTENT_NOTIFICATION_ID = 123
         const val REST_NOTIFICATION_ID = 1234
@@ -43,6 +63,11 @@ class WorkoutNotificationManager(private val context: Context) {
         const val REST_CHANNEL_ID = "rest_channel"
 
         private const val REST_NOTIFICATION_LIFETIME_MS = 10_000L
+
+        private val REST_TONE_AUDIO_ATTRIBUTES = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
     }
 
     private var clearRestJob: Job? = null
@@ -131,6 +156,125 @@ class WorkoutNotificationManager(private val context: Context) {
         clearRestJob = MainScope().launch {
             delay(REST_NOTIFICATION_LIFETIME_MS)
             manager.cancel(REST_NOTIFICATION_ID)
+        }
+    }
+
+    fun playRestCountdownTone(remainingSecs: Long, targetEpochMs: Long) {
+        if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0 ||
+            audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+        ) {
+            cancelRestCountdownTones()
+            return
+        }
+        if (restCountdownPlaybacks.containsKey(targetEpochMs)) {
+            return
+        }
+        var track: AudioTrack? = null
+        try {
+            if (restCountdownPlaybacks.isEmpty() && !requestRestToneAudioFocus()) {
+                return
+            }
+            val samples = RestTonePcm.createCountdown(remainingSecs.toInt())
+            val audioTrack = AudioTrack.Builder()
+                .setAudioAttributes(REST_TONE_AUDIO_ATTRIBUTES)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(RestTonePcm.SAMPLE_RATE)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(samples.size * 2)
+                .build()
+            track = audioTrack
+            check(audioTrack.state != AudioTrack.STATE_UNINITIALIZED) {
+                "AudioTrack initialization failed: state=${audioTrack.state}"
+            }
+            val written = audioTrack.write(samples, 0, samples.size)
+            check(written == samples.size) { "Incomplete PCM write: $written/${samples.size}" }
+            check(audioTrack.state == AudioTrack.STATE_INITIALIZED) {
+                "AudioTrack not ready after write: state=${audioTrack.state}"
+            }
+            restCountdownPlaybacks[targetEpochMs] = audioTrack
+            audioTrack.setPlaybackPositionUpdateListener(
+                object : AudioTrack.OnPlaybackPositionUpdateListener {
+                    override fun onMarkerReached(completedTrack: AudioTrack) {
+                        if (restCountdownPlaybacks[targetEpochMs] === audioTrack) {
+                            releaseCountdownTone(targetEpochMs)
+                        }
+                    }
+
+                    override fun onPeriodicNotification(completedTrack: AudioTrack) = Unit
+                },
+                restToneHandler,
+            )
+            check(audioTrack.setNotificationMarkerPosition(samples.size - 1) == AudioTrack.SUCCESS)
+            audioTrack.play()
+            val bufferMs = samples.size * 1_000L / RestTonePcm.SAMPLE_RATE
+            restToneHandler.postAtTime(
+                {
+                    if (restCountdownPlaybacks[targetEpochMs] === audioTrack) {
+                        releaseCountdownTone(targetEpochMs)
+                    }
+                },
+                audioTrack,
+                SystemClock.uptimeMillis() + bufferMs + 2_000,
+            )
+        } catch (e: Exception) {
+            if (restCountdownPlaybacks.containsKey(targetEpochMs)) {
+                releaseCountdownTone(targetEpochMs)
+            } else {
+                track?.release()
+                if (restCountdownPlaybacks.isEmpty()) abandonRestToneAudioFocus()
+            }
+            Log.e("WorkoutNotificationManager", "Failed to play rest countdown tone", e)
+        }
+    }
+
+    private fun requestRestToneAudioFocus(): Boolean {
+        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(REST_TONE_AUDIO_ATTRIBUTES)
+                .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                .build()
+            restToneAudioFocusRequest = request
+            audioManager.requestAudioFocus(request)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                audioFocusChangeListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+            )
+        }
+        val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        if (!granted) restToneAudioFocusRequest = null
+        return granted
+    }
+
+    fun cancelRestCountdownTones() {
+        restCountdownPlaybacks.keys.toList().forEach(::releaseCountdownTone)
+    }
+
+    private fun releaseCountdownTone(key: Long) {
+        val playback = restCountdownPlaybacks.remove(key) ?: return
+        restToneHandler.removeCallbacksAndMessages(playback)
+        try {
+            playback.stop()
+        } finally {
+            playback.release()
+            if (restCountdownPlaybacks.isEmpty()) abandonRestToneAudioFocus()
+        }
+    }
+
+    private fun abandonRestToneAudioFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            restToneAudioFocusRequest?.let(audioManager::abandonAudioFocusRequest)
+            restToneAudioFocusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(audioFocusChangeListener)
         }
     }
 

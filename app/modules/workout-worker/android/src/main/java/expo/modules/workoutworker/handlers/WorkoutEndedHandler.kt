@@ -18,6 +18,7 @@ class WorkoutEndedHandler(
         dispatch: (type: String, event: WorkoutMessage) -> Unit
     ) {
         notificationManager.clearPersistentNotification()
+        notificationManager.cancelRestCountdownTones()
     }
 
 }

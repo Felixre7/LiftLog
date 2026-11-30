@@ -8,6 +8,7 @@ import com.limajuice.liftlog.DistanceCardioTarget
 import com.limajuice.liftlog.RecordedCardioExercise
 import com.limajuice.liftlog.RecordedCardioExerciseSet
 import com.limajuice.liftlog.RecordedWeightedExercise
+import com.limajuice.liftlog.RestTimerInfo
 import com.limajuice.liftlog.TimeCardioTarget
 import com.limajuice.liftlog.Translations
 import com.limajuice.liftlog.Weight
@@ -17,7 +18,12 @@ import com.limajuice.liftlog.WorkoutUpdatedEvent
 import expo.modules.workoutworker.utils.RepeatingTimerAction
 import expo.modules.workoutworker.utils.RestWindow
 import expo.modules.workoutworker.utils.WorkoutNotificationManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.DurationUnit.SECONDS
@@ -33,6 +39,10 @@ class WorkoutUpdatedHandler(
     }
 
     val timer = RepeatingTimerAction(MainScope(), {})
+    private val restCountdownScope = MainScope()
+    private var restCountdownJob: Job? = null
+    private var scheduledCountdown: Triple<Long, Long, Boolean>? = null
+
 
     // Every workout update restarts the timer callback, so "have we announced this target yet" has to
     // outlive it - otherwise a set left running past its target re-announces on every update.
@@ -44,9 +54,16 @@ class WorkoutUpdatedHandler(
     ) {
         try {
             val workoutUpdatedEvent = event.payload as WorkoutUpdatedEvent
+            if (workoutUpdatedEvent.restTimerInfo == null) {
+                cancelRestCountdown()
+            }
 
             when {
-                workoutUpdatedEvent.restTimerInfo != null -> showRestTimerNotification(event.translations, workoutUpdatedEvent)
+                workoutUpdatedEvent.restTimerInfo != null -> showRestTimerNotification(
+                    event.translations,
+                    workoutUpdatedEvent,
+                    event.appConfiguration.restCountdownTonesEnabled,
+                )
                 workoutUpdatedEvent.cardioTimerInfo != null -> showCardioTimerNotification(event.translations, workoutUpdatedEvent)
                 workoutUpdatedEvent.currentExerciseDetails != null -> showCurrentExerciseNotification(
                     event.translations,
@@ -97,9 +114,12 @@ class WorkoutUpdatedHandler(
     private fun showRestTimerNotification(
         translations: Translations,
         workoutUpdatedEvent: WorkoutUpdatedEvent,
+        restCountdownTonesEnabled: Boolean,
     ) {
 
-        val restTimerInfo = workoutUpdatedEvent.restTimerInfo ?:return
+        val restTimerInfo = workoutUpdatedEvent.restTimerInfo ?: return
+        scheduleRestCountdown(restTimerInfo, restCountdownTonesEnabled)
+
         fun getProgress(): Long {
             val timeStartSecs = restTimerInfo.startedAt.epochSeconds
             val now = Clock.System.now().epochSeconds
@@ -179,6 +199,52 @@ class WorkoutUpdatedHandler(
             notificationManager.notifyPersistent(notifBuilder.build())
         }
         timer.start()
+    }
+
+    @OptIn(ExperimentalTime::class)
+    private fun scheduleRestCountdown(
+        restTimerInfo: RestTimerInfo,
+        countdownTonesEnabled: Boolean,
+    ) {
+        val schedule = Triple(
+            restTimerInfo.partiallyEndAt.toEpochMilliseconds(),
+            restTimerInfo.endAt.toEpochMilliseconds(),
+            countdownTonesEnabled,
+        )
+        if (scheduledCountdown == schedule) return
+
+        cancelRestCountdown()
+        if (!countdownTonesEnabled) return
+        scheduledCountdown = schedule
+        restCountdownJob = restCountdownScope.launch {
+            val boundaries = listOf(schedule.first, schedule.second)
+                .filter { it > restTimerInfo.startedAt.toEpochMilliseconds() }
+                .distinct()
+            for (targetMs in boundaries) {
+                for (remainingSecs in 3L downTo 1L) {
+                    scheduleAtTime(targetMs - remainingSecs * 1_000) {
+                        notificationManager.playRestCountdownTone(remainingSecs, targetMs)
+                    }
+                }
+            }
+        }
+    }
+
+    @OptIn(ExperimentalTime::class)
+    private fun CoroutineScope.scheduleAtTime(targetEpochMs: Long, action: suspend () -> Unit) {
+        launch {
+            val delayMs = targetEpochMs - Clock.System.now().toEpochMilliseconds()
+            if (delayMs <= 0) return@launch
+            delay(delayMs)
+            action()
+        }
+    }
+
+    private fun cancelRestCountdown() {
+        if (scheduledCountdown != null) notificationManager.cancelRestCountdownTones()
+        restCountdownJob?.cancel()
+        restCountdownJob = null
+        scheduledCountdown = null
     }
 
 
@@ -344,5 +410,8 @@ class WorkoutUpdatedHandler(
 
     override fun onDestroy() {
         timer.destroy()
+        cancelRestCountdown()
+        restCountdownScope.cancel()
+        notificationManager.cancelRestCountdownTones()
     }
 }

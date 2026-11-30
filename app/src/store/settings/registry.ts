@@ -64,6 +64,7 @@ export const preferenceRegistry = {
   showFeed: pref({ default: true, codec: boolCodec }),
   showAccomplishments: pref({ default: true, codec: boolCodec }),
   restNotifications: pref({ default: true, codec: boolCodec }),
+  restCountdownTones: pref({ default: false, codec: boolCodec }),
   restTimersEnabled: pref({ default: true, codec: boolCodec }),
   crashReportsEnabled: pref({ default: true, codec: boolCodec }),
   welcomeWizardCompleted: pref({ default: false, codec: boolCodec }),
